@@ -1,7 +1,8 @@
 #include "notes/server.hpp"
-#include <iostream>
 
-int main() {
-    std::cout << notes::server::status() << '\n';
-    return 0;
+int main(int argc, char** argv) {
+    notes::server::ServerConfig config;
+    int exit_code = 0;
+    if (!notes::server::parse_args(argc, argv, config, exit_code)) return exit_code;
+    return notes::server::run(config);
 }
