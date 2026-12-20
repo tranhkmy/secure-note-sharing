@@ -1,0 +1,18 @@
+# Dependencies of the Secure Note Sharing project (C++17).
+# This is NOT a pip file: C++ libraries are installed by scripts/setup_macos.sh
+# (macOS) or by the apt command below (Ubuntu/Debian). No Python virtualenv is needed.
+#
+# name            version tested      how it is obtained                         license
+# --------------  ------------------  ------------------------------------------  ----------
+# C++ compiler    Apple clang 13+ / GCC 9+ / Clang 10+ (C++17)
+#                                     macOS: xcode-select --install               -
+# make            GNU Make 3.81+      comes with the compiler tools               GPL
+# OpenSSL         3.5.10 (3.5 LTS)    macOS: scripts/setup_macos.sh (builds into  Apache-2.0
+#                 (3.0+ works)        ~/.local/openssl-3.5); Ubuntu: libssl-dev
+# SQLite          3.x (any 3.7.0+)    macOS: built into the system SDK;           Public domain
+#                                     Ubuntu: libsqlite3-dev
+# cpp-httplib     0.60.1              vendored: third_party/httplib.h             MIT
+# nlohmann/json   3.11.3              vendored: third_party/nlohmann/json.hpp     MIT
+#
+# Ubuntu/Debian one-liner:
+#   sudo apt install build-essential libssl-dev libsqlite3-dev

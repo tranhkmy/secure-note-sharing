@@ -1,12 +1,15 @@
 # Secure Note Sharing (Lab02)
 
-Starter repo cho nhóm 4 người, C++17. Đây chỉ là bộ khung buildable, chưa triển khai chức năng ứng dụng.
+Ứng dụng chia sẻ ghi chú bảo mật, nhóm 4 người, C++17. Module server (xác thực, JWT, API ghi chú) đã chạy được; xem `project_02_source/docs/API.md`.
 
 ## Yêu cầu
 - Git, compiler C++17 (Clang hoặc GCC), Make.
 - macOS: `xcode-select --install` (nếu chưa có compiler).
 - Linux (Debian/Ubuntu): `sudo apt install build-essential git`.
-- Cần thống nhất thư viện mật mã, HTTP, JWT và lưu trữ trước khi triển khai. Đề cho phép dùng thư viện chuẩn/phổ biến. OpenSSL là một lựa chọn đề xuất cho AES-GCM/ECDH; starter chưa phụ thuộc thư viện bên ngoài.
+- Thư viện: OpenSSL 3 (libcrypto) và SQLite 3. cpp-httplib và nlohmann/json đã nằm sẵn trong `project_02_source/third_party/`. Danh sách phiên bản: `project_02_source/requirements.txt`.
+- macOS (kể cả Big Sur): `bash project_02_source/scripts/setup_macos.sh` (cài Command Line Tools và build OpenSSL 3.5 LTS vào `~/.local/openssl-3.5`, khoảng 15-30 phút, chỉ một lần).
+- Ubuntu/Debian: `sudo apt install build-essential libssl-dev libsqlite3-dev`.
+- Nếu OpenSSL nằm chỗ khác: `make OPENSSL_PREFIX=/duong/dan/openssl`.
 
 ## Build và test
 Tại thư mục gốc:
@@ -16,7 +19,7 @@ make test
 ./build/server
 ./build/client
 ```
-Hai chương trình hiện chỉ in trạng thái starter rồi thoát, chưa kết nối mạng.
+`./build/server` chạy HTTP server ở `http://127.0.0.1:8080` (dữ liệu trong `./data`, `--help` để xem tùy chọn). Client hiện vẫn là starter.
 `make clean` xóa thư mục build. Có thể dùng `make CXX=clang++` hoặc `make CXX=g++`.
 
 ## Phân công
