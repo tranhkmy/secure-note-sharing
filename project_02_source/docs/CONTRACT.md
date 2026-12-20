@@ -1,6 +1,6 @@
 # Contract đề xuất (thống nhất ngày 1)
 
-Chưa phải API đã triển khai. Cả nhóm review format, status code, cách xác thực và quản lý khóa trước khi code.
+Các route /auth và /notes đã triển khai; định dạng chi tiết, status code và cách gắn thêm route chia sẻ nằm trong docs/API.md. Các route /shares vẫn là đề xuất.
 
 ## API dự kiến
 
@@ -8,6 +8,7 @@ Chưa phải API đã triển khai. Cả nhóm review format, status code, cách
 |---|---|---|
 | POST | /auth/register | Khôi Vũ |
 | POST | /auth/login | Khôi Vũ |
+| GET | /auth/me | Khôi Vũ |
 | POST | /notes | Khôi Vũ |
 | GET | /notes | Khôi Vũ |
 | GET | /notes/:id | Khôi Vũ |
