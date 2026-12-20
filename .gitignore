@@ -1,0 +1,15 @@
+build/
+data/
+client-data/
+.env
+.env.*
+!.env.example
+*.o
+*.d
+*.exe
+*.pem
+*.key
+*.db
+.DS_Store
+.vscode/
+.idea/
