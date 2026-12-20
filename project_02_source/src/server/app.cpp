@@ -1,6 +1,7 @@
 #include "notes/server/app.hpp"
 
 #include "notes/server/encoding.hpp"
+#include "notes/sharing.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -123,6 +124,7 @@ void NoteServer::register_routes() {
     http_.Get("/notes", [this](const httplib::Request& q, httplib::Response& r) { handle_list(q, r); });
     http_.Get("/notes/:id", [this](const httplib::Request& q, httplib::Response& r) { handle_download(q, r); });
     http_.Delete("/notes/:id", [this](const httplib::Request& q, httplib::Response& r) { handle_delete(q, r); });
+    notes::sharing::register_share_routes(*this);
 }
 
 bool NoteServer::listen() { return http_.listen(config_.host, config_.port); }

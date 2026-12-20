@@ -33,9 +33,13 @@ MODULE_SRC := $(filter-out $(MAIN_SRC),$(SERVER_SRC) $(CLIENT_SRC) $(CRYPTO_SRC)
 
 # Each .cpp is compiled once into build/obj (httplib.h is large; this keeps rebuilds fast).
 obj = $(patsubst $(SRC)/%.cpp,$(BUILD)/obj/%.o,$(1))
+# Server objects without main(). The server now calls register_share_routes(), and sharing.o
+# calls back into NoteServer/Storage, so the two must always be linked together.
+SERVER_LIB_OBJ := $(call obj,$(filter-out $(MAIN_SRC),$(SERVER_SRC)))
 SERVER_OBJ := $(call obj,$(SERVER_SRC) $(CRYPTO_SRC) $(SHARING_SRC))
-CLIENT_OBJ := $(call obj,$(CLIENT_SRC) $(CRYPTO_SRC) $(SHARING_SRC))
+CLIENT_OBJ := $(call obj,$(CLIENT_SRC) $(CRYPTO_SRC) $(SHARING_SRC)) $(SERVER_LIB_OBJ)
 MODULE_OBJ := $(call obj,$(MODULE_SRC))
+SHARING_OBJ := $(call obj,$(SHARING_SRC))
 
 .PHONY: all test clean
 all: $(BUILD)/server $(BUILD)/client
@@ -57,12 +61,16 @@ $(BUILD)/client: $(CLIENT_OBJ)
 $(BUILD)/smoke_test: $(BUILD)/obj/test/smoke_test.o $(MODULE_OBJ)
 	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
 
-$(BUILD)/server_test: $(BUILD)/obj/test/server_test.o $(call obj,$(filter-out $(MAIN_SRC),$(SERVER_SRC)))
+$(BUILD)/server_test: $(BUILD)/obj/test/server_test.o $(SERVER_LIB_OBJ) $(SHARING_OBJ)
 	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
 
-test: all $(BUILD)/smoke_test $(BUILD)/server_test
+$(BUILD)/sharing_test: $(BUILD)/obj/test/sharing_test.o $(SERVER_LIB_OBJ) $(SHARING_OBJ)
+	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+test: all $(BUILD)/smoke_test $(BUILD)/server_test $(BUILD)/sharing_test
 	$(BUILD)/smoke_test
 	$(BUILD)/server_test
+	$(BUILD)/sharing_test
 	$(BUILD)/server --version
 	$(BUILD)/client
 
