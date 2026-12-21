@@ -13,11 +13,11 @@ Các route /auth và /notes đã triển khai; định dạng chi tiết, status
 | GET | /notes | Khôi Vũ |
 | GET | /notes/:id | Khôi Vũ |
 | DELETE | /notes/:id | Khôi Vũ |
-| POST | /shares | Khang |
-| GET | /shares/:token | Khang |
-| DELETE | /shares/:token | Khang |
+| POST | /shares | My |
+| GET | /shares/:token | My |
+| DELETE | /shares/:token | My |
 
-Phúc viết client gọi API. My cung cấp giao diện hàm encrypt/decrypt và cơ chế truy xuất khóa cá nhân. Khang và My thống nhất cách bọc khóa tập tin bằng khóa phiên; bổ sung endpoint phục vụ trao đổi khóa sau khi thống nhất quy trình.
+Khang viết client gọi API. Phúc cung cấp hàm encrypt/decrypt và key store. My cung cấp mã hóa khóa chia sẻ và HTTP API; xem SHARING.md.
 
 ## Các nguyên tắc
 - Mật khẩu lưu dạng password hash, không lưu plaintext; thống nhất thuật toán/thư viện.
