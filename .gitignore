@@ -13,3 +13,9 @@ client-data/
 .DS_Store
 .vscode/
 .idea/
+
+# macOS
+__MACOSX/
+._*
+.AppleDouble
+.LSOverride
