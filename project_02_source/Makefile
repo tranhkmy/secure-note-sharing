@@ -33,8 +33,10 @@ MODULE_SRC := $(filter-out $(MAIN_SRC),$(SERVER_SRC) $(CLIENT_SRC) $(CRYPTO_SRC)
 
 # Each .cpp is compiled once into build/obj (httplib.h is large; this keeps rebuilds fast).
 obj = $(patsubst $(SRC)/%.cpp,$(BUILD)/obj/%.o,$(1))
+SERVER_LIB_OBJ := $(call obj,$(filter-out $(MAIN_SRC),$(SERVER_SRC)))
+ENCODING_OBJ := $(call obj,$(SRC)/server/encoding.cpp)
 SERVER_OBJ := $(call obj,$(SERVER_SRC) $(CRYPTO_SRC) $(SHARING_SRC))
-CLIENT_OBJ := $(call obj,$(CLIENT_SRC) $(CRYPTO_SRC) $(SHARING_SRC))
+CLIENT_OBJ := $(call obj,$(CLIENT_SRC) $(CRYPTO_SRC) $(SHARING_SRC)) $(ENCODING_OBJ)
 MODULE_OBJ := $(call obj,$(MODULE_SRC))
 
 .PHONY: all test clean
@@ -57,14 +59,22 @@ $(BUILD)/client: $(CLIENT_OBJ)
 $(BUILD)/smoke_test: $(BUILD)/obj/test/smoke_test.o $(MODULE_OBJ)
 	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
 
-$(BUILD)/server_test: $(BUILD)/obj/test/server_test.o $(call obj,$(filter-out $(MAIN_SRC),$(SERVER_SRC)))
+$(BUILD)/server_test: $(BUILD)/obj/test/server_test.o $(SERVER_LIB_OBJ)
 	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
 
-test: all $(BUILD)/smoke_test $(BUILD)/server_test
+$(BUILD)/crypto_test: $(BUILD)/obj/test/crypto_test.o $(call obj,$(CRYPTO_SRC)) $(ENCODING_OBJ)
+	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+$(BUILD)/integration_test: $(BUILD)/obj/test/integration_test.o $(MODULE_OBJ)
+	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+test: all $(BUILD)/smoke_test $(BUILD)/server_test $(BUILD)/crypto_test $(BUILD)/integration_test
 	$(BUILD)/smoke_test
 	$(BUILD)/server_test
+	$(BUILD)/crypto_test
+	$(BUILD)/integration_test
 	$(BUILD)/server --version
-	$(BUILD)/client
+	$(BUILD)/client --version
 
 clean:
 	rm -rf $(BUILD)
