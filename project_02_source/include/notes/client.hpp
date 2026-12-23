@@ -1,10 +1,12 @@
 #pragma once
 // Client module: session management, HTTP communication, local per-user storage
-// and integration with notes::crypto (and notes::sharing once merged into main).
+// and full E2EE integration with notes::crypto (Phuc) and notes::sharing (My).
 //
 // ClientSession is completely free of std::cin / std::cout so automated tests
-// (integration_test.cpp) and the interactive CLI menu (src/client/main.cpp) can
+// (integration_test.cpp) and the interactive CLI menu (src/client/main.cpp)
 // drive the exact same code paths.
+#include "notes/sharing.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -16,15 +18,11 @@ namespace notes::client {
 // Kept for smoke_test compatibility.
 const char* status() noexcept;
 
-// Whether end-to-end sharing is active in this build (false while notes::sharing
-// on main is still a starter placeholder; flips to true once sharing is merged).
-bool is_sharing_supported() noexcept;
-
 struct ClientConfig {
     std::string host = "127.0.0.1";
     int port = 8080;
     std::filesystem::path data_dir = "client_data";
-    int timeout_seconds = 10;
+    int timeout_seconds = 30;
 };
 
 // Parses CLI flags (--host, --port, --dir, --version, --help).
@@ -56,27 +54,32 @@ struct NoteSummary {
     std::int64_t created_at = 0;
 };
 
+// Output returned to the sender (Alice) after POST /shares succeeds.
+// Alice sends {url (or token), owner_id, note_id, sender_public_b64} to Bob
+// over an authenticated out-of-band channel (docs/SHARING.md).
 struct ShareCreated {
-    std::string share_token;
-    std::string share_path;
+    std::string token;
+    std::string url;
     std::string note_id;
-    std::string recipient;  // empty for public links
+    std::int64_t owner_id = 0;
+    std::int64_t recipient_id = 0;
     std::int64_t expires_at = 0;
-    std::optional<std::int64_t> max_views;
+    std::string sender_public_b64;
 };
 
+// Metadata of a shared note opened and decrypted by the recipient (Bob).
 struct ShareOpened {
     std::string note_id;
     std::string filename;
-    std::string owner_username;
+    std::int64_t owner_id = 0;
+    std::int64_t recipient_id = 0;
     std::int64_t size = 0;
     std::int64_t expires_at = 0;
-    std::optional<std::int64_t> views_left;
 };
 
 // Stateful client session for a single local user profile under config.data_dir/<username>/.
-// Holds the active JWT in memory (wiped on logout or destruction) and persists session
-// and keystore files inside the per-user directory with owner-only permissions (0600 on POSIX).
+// Holds the active JWT and any pending in-memory X25519 receive keypair (never written to disk),
+// and persists session.json + keystore.json inside the per-user directory with mode 0600 on POSIX.
 class ClientSession {
 public:
     explicit ClientSession(ClientConfig config);
@@ -93,7 +96,6 @@ public:
     // Per-user local file paths (empty when no user is active).
     std::filesystem::path user_dir() const;
     std::filesystem::path keystore_path() const;
-    std::filesystem::path identity_path() const;
     std::filesystem::path session_path() const;
 
     // Attempts to reload the most recently active user's saved session from disk
@@ -119,20 +121,32 @@ public:
     // Deletes DELETE /notes/:id on the server and removes its key from the local keystore.
     ApiResult delete_note(const std::string& note_id);
 
-    // ---- Identity Keys & E2EE Sharing (pending notes::sharing merge on main) ------------
-    // Ensures <dir>/<user>/identity.json exists and publishes public keys via PUT /keys/identity.
-    ApiResult ensure_identity_keys(std::string& fingerprint_out);
-    ApiResult my_fingerprint(std::string& fingerprint_out);
-    ApiResult peer_fingerprint(const std::string& peer_username, std::string& fingerprint_out);
+    // ---- E2EE Sharing (integrated with notes::sharing — docs/SHARING.md) ----------------
+    // Step 1 (Recipient / Bob): generates a fresh in-memory X25519 receive keypair for one
+    // incoming share (never persisted to disk) and outputs {user_id, Base64 public key}
+    // so Bob can send them to Alice over an authenticated out-of-band channel.
+    ApiResult prepare_receive_key(std::string& public_key_b64_out);
+    bool has_receive_key() const noexcept { return static_cast<bool>(receive_keypair_); }
+    std::optional<std::string> current_receive_public_b64() const;
 
-    ApiResult create_share(const std::string& note_id, const std::string& recipient_username,
-                           std::int64_t ttl_seconds, std::optional<std::int64_t> max_views,
+    // Step 2 & 3 (Owner / Alice): wraps the note's local AES file key for recipient_public_b64
+    // using notes::sharing::prepare_share_payload and sends POST /shares.
+    ApiResult create_share(const std::string& note_id, std::int64_t recipient_id,
+                           const std::string& recipient_public_b64, std::int64_t ttl_seconds,
                            ShareCreated& out);
-    // Fetches GET /shares/:token, unwraps the file key, verifies AES-256-GCM (AAD = note.filename)
-    // via notes::crypto::decrypt_aes_gcm, writes plaintext to output_path and wipes the file key.
-    ApiResult open_share(const std::string& token_or_path, const std::filesystem::path& output_path,
-                         ShareOpened& out);
-    ApiResult revoke_share(const std::string& token_or_path);
+
+    // Step 4 (Recipient / Bob): fetches GET /shares/:token with Bob's JWT, verifies the
+    // expected ShareContext + Alice's out-of-band sender_public_b64 and decrypts via
+    // notes::sharing::decrypt_shared_note, writes plaintext to output_path, wipes plaintext
+    // from RAM and destroys the one-time in-memory receive keypair when consume_receive_key is true.
+    ApiResult open_share(const std::string& token_or_url, const std::string& expected_note_id,
+                         std::int64_t expected_owner_id,
+                         const std::string& expected_sender_public_b64,
+                         const std::filesystem::path& output_path, ShareOpened& out,
+                         bool consume_receive_key = true);
+
+    // Step 5 (Owner / Alice): calls DELETE /shares/:token to revoke future access.
+    ApiResult revoke_share(const std::string& token_or_url);
 
 private:
     std::filesystem::path last_session_marker() const;
@@ -145,6 +159,7 @@ private:
     std::int64_t user_id_ = 0;
     std::string username_;
     std::string jwt_token_;
+    notes::sharing::KeyPair receive_keypair_{nullptr, &EVP_PKEY_free};
 };
 
 }  // namespace notes::client

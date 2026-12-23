@@ -2,7 +2,6 @@
 
 #include "notes/crypto.hpp"
 #include "notes/server/encoding.hpp"
-#include "notes/sharing.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -14,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <string_view>
 #include <system_error>
 
 namespace notes::client {
@@ -99,6 +99,7 @@ std::optional<std::string> read_text_file(const fs::path& path) {
 
 httplib::Client make_http_client(const ClientConfig& cfg) {
     httplib::Client cli(cfg.host, cfg.port);
+    cli.set_keep_alive(false);
     cli.set_connection_timeout(cfg.timeout_seconds, 0);
     cli.set_read_timeout(cfg.timeout_seconds, 0);
     cli.set_write_timeout(cfg.timeout_seconds, 0);
@@ -131,9 +132,9 @@ std::string network_error_message(const ClientConfig& cfg, httplib::Error err) {
     return os.str();
 }
 
-// Accepts either a raw 43-char token or a path/URL ending with /shares/<token>.
-std::string extract_share_token(const std::string& token_or_path) {
-    std::string trimmed = token_or_path;
+// Accepts either a raw 64-char hex token, "/shares/<token>", or "http://host:port/shares/<token>".
+std::string extract_share_token(const std::string& token_or_url) {
+    std::string trimmed = token_or_url;
     while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) {
         trimmed.pop_back();
     }
@@ -147,6 +148,18 @@ std::string extract_share_token(const std::string& token_or_path) {
         return trimmed.substr(slash + 1);
     }
     return trimmed;
+}
+
+bool is_hex_string(std::string_view s, std::size_t expected_len) {
+    if (s.size() != expected_len) return false;
+    return std::all_of(s.begin(), s.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+std::string encode_b64(const notes::sharing::Bytes& bytes) {
+    return notes::server::enc::base64_encode(
+        std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
 }
 
 std::optional<NoteSummary> parse_note_summary(const json& obj) {
@@ -165,65 +178,6 @@ std::optional<NoteSummary> parse_note_summary(const json& obj) {
     };
 }
 
-// Helper ready for E2EE shared-note decryption once notes::sharing is merged:
-// matches src/crypto/crypto.cpp format (metadata.{alg, nonce, tag} in Base64, AAD = filename).
-[[maybe_unused]] bool decrypt_shared_note_payload(const json& note_obj,
-                                                  const std::string& ciphertext_b64,
-                                                  std::vector<uint8_t>& file_key,
-                                                  const fs::path& output_path,
-                                                  std::string& error_out) {
-    if (!note_obj.is_object() || !note_obj.contains("filename") ||
-        !note_obj["filename"].is_string() || !note_obj.contains("metadata") ||
-        !note_obj["metadata"].is_object()) {
-        notes::crypto::secure_zero(file_key);
-        error_out = "malformed shared note metadata";
-        return false;
-    }
-    const std::string filename = note_obj["filename"].get<std::string>();
-    const json& meta = note_obj["metadata"];
-    if (!meta.contains("nonce") || !meta["nonce"].is_string() ||
-        !meta.contains("tag") || !meta["tag"].is_string()) {
-        notes::crypto::secure_zero(file_key);
-        error_out = "missing AES-GCM nonce or tag in shared note metadata";
-        return false;
-    }
-
-    const auto ct = notes::server::enc::base64_decode(ciphertext_b64);
-    const auto nonce = notes::server::enc::base64_decode(meta["nonce"].get<std::string>());
-    const auto tag = notes::server::enc::base64_decode(meta["tag"].get<std::string>());
-    if (!ct || !nonce || !tag) {
-        notes::crypto::secure_zero(file_key);
-        error_out = "invalid Base64 in shared note payload";
-        return false;
-    }
-
-    notes::crypto::EncryptedNote encrypted{
-        std::vector<uint8_t>(ct->begin(), ct->end()),
-        std::vector<uint8_t>(nonce->begin(), nonce->end()),
-        std::vector<uint8_t>(tag->begin(), tag->end()),
-        meta.value("alg", std::string("AES-256-GCM")),
-    };
-    const std::vector<uint8_t> aad(filename.begin(), filename.end());
-    auto plaintext = notes::crypto::decrypt_aes_gcm(encrypted, file_key, aad);
-    notes::crypto::secure_zero(file_key);
-    if (!plaintext) {
-        error_out = "AES-256-GCM authentication failed while decrypting shared note";
-        return false;
-    }
-
-    if (output_path.has_parent_path()) {
-        std::error_code ec;
-        fs::create_directories(output_path.parent_path(), ec);
-    }
-    const bool written = notes::crypto::write_file_bytes(output_path.string(), *plaintext);
-    notes::crypto::secure_zero(*plaintext);
-    if (!written) {
-        error_out = "cannot write decrypted output file: " + output_path.string();
-        return false;
-    }
-    return true;
-}
-
 void print_usage(std::ostream& os) {
     os << "Usage: client [--host HOST] [--port PORT] [--dir DIR] [--version] [--help]\n"
           "  --host HOST   server address (default 127.0.0.1)\n"
@@ -233,22 +187,10 @@ void print_usage(std::ostream& os) {
           "  --help        show this help message and exit\n";
 }
 
-ApiResult sharing_pending_result() {
-    return ApiResult::failure(
-        501,
-        "sharing module is not merged on main yet (notes::sharing starter active)");
-}
-
 }  // namespace
 
 const char* status() noexcept {
-    return "client: auth + encrypted notes CLI ready (sharing pending merge)";
-}
-
-bool is_sharing_supported() noexcept {
-    const char* s = notes::sharing::status();
-    if (s == nullptr) return false;
-    return std::string_view(s).find("not implemented") == std::string_view::npos;
+    return "client: auth + encrypted notes + E2EE sharing CLI ready";
 }
 
 bool parse_args(int argc, char** argv, ClientConfig& config, int& exit_code) {
@@ -305,6 +247,7 @@ ClientSession::~ClientSession() {
 }
 
 void ClientSession::clear_memory_session() noexcept {
+    receive_keypair_.reset();
     wipe_string(jwt_token_);
     username_.clear();
     user_id_ = 0;
@@ -319,11 +262,6 @@ fs::path ClientSession::user_dir() const {
 fs::path ClientSession::keystore_path() const {
     const fs::path dir = user_dir();
     return dir.empty() ? fs::path{} : (dir / "keystore.json");
-}
-
-fs::path ClientSession::identity_path() const {
-    const fs::path dir = user_dir();
-    return dir.empty() ? fs::path{} : (dir / "identity.json");
 }
 
 fs::path ClientSession::session_path() const {
@@ -370,7 +308,8 @@ ApiResult ClientSession::handle_unauthorized(const std::string& server_error) {
         server_error.find("invalid signature") != std::string::npos) {
         remove_session_from_disk();
         clear_memory_session();
-        return ApiResult::failure(401, "session expired or invalid (" + server_error + "); please log in again");
+        return ApiResult::failure(
+            401, "session expired or invalid (" + server_error + "); please log in again");
     }
     return ApiResult::failure(401, server_error);
 }
@@ -412,6 +351,7 @@ ApiResult ClientSession::resume_saved_session() {
         }
         return check;
     }
+    save_session_to_disk();
     return ApiResult::success(200);
 }
 
@@ -480,12 +420,6 @@ ApiResult ClientSession::login(const std::string& username, const std::string& p
     ensure_private_dir(user_dir());
     if (!save_session_to_disk()) {
         return ApiResult::failure(0, "logged in, but could not persist local session file");
-    }
-
-    // When notes::sharing is available, publish/refresh our Ed25519 + X25519 keys automatically.
-    if (is_sharing_supported()) {
-        std::string fp;
-        ensure_identity_keys(fp);
     }
     return ApiResult::success(200);
 }
@@ -649,61 +583,192 @@ ApiResult ClientSession::delete_note(const std::string& note_id) {
 }
 
 // =========================================================================================
-// Identity Keys & E2EE Sharing (stubs until notes::sharing is merged onto main)
+// E2EE Sharing (integrated with notes::sharing — docs/SHARING.md)
 // =========================================================================================
-ApiResult ClientSession::ensure_identity_keys(std::string& fingerprint_out) {
-    fingerprint_out.clear();
-    if (!is_authenticated()) return ApiResult::failure(401, "not logged in");
-    return sharing_pending_result();
+std::optional<std::string> ClientSession::current_receive_public_b64() const {
+    if (!receive_keypair_) return std::nullopt;
+    const auto pub = notes::sharing::public_key(receive_keypair_);
+    if (!pub) return std::nullopt;
+    return encode_b64(*pub);
 }
 
-ApiResult ClientSession::my_fingerprint(std::string& fingerprint_out) {
-    fingerprint_out.clear();
+ApiResult ClientSession::prepare_receive_key(std::string& public_key_b64_out) {
+    public_key_b64_out.clear();
     if (!is_authenticated()) return ApiResult::failure(401, "not logged in");
-    return sharing_pending_result();
+
+    // Step 1 of docs/SHARING.md: confirm our numeric user ID via GET /auth/me,
+    // generate a fresh in-memory X25519 pair and export its Base64 public key.
+    UserInfo me;
+    const ApiResult auth_res = whoami(me);
+    if (!auth_res.ok) return auth_res;
+
+    auto pair = notes::sharing::generate_keypair();
+    const auto pub = notes::sharing::public_key(pair);
+    if (!pair || !pub) {
+        return ApiResult::failure(0, "failed to generate X25519 recipient keypair");
+    }
+
+    receive_keypair_ = std::move(pair);
+    public_key_b64_out = encode_b64(*pub);
+    return ApiResult::success(200);
 }
 
-ApiResult ClientSession::peer_fingerprint(const std::string& peer_username,
-                                          std::string& fingerprint_out) {
-    fingerprint_out.clear();
-    if (!is_authenticated()) return ApiResult::failure(401, "not logged in");
-    if (peer_username.empty()) return ApiResult::failure(0, "username must not be empty");
-    return sharing_pending_result();
-}
-
-ApiResult ClientSession::create_share(const std::string& note_id,
-                                      const std::string& recipient_username,
-                                      std::int64_t ttl_seconds,
-                                      std::optional<std::int64_t> max_views,
-                                      ShareCreated& out) {
+ApiResult ClientSession::create_share(const std::string& note_id, std::int64_t recipient_id,
+                                      const std::string& recipient_public_b64,
+                                      std::int64_t ttl_seconds, ShareCreated& out) {
     out = ShareCreated{};
     if (!is_authenticated()) return ApiResult::failure(401, "not logged in");
-    if (note_id.empty()) return ApiResult::failure(0, "note_id must not be empty");
-    if (ttl_seconds < 1 || ttl_seconds > 604800) {
-        return ApiResult::failure(0, "ttl_seconds must be between 1 and 604800");
+    if (!is_hex_string(note_id, 32)) {
+        return ApiResult::failure(0, "note_id must be 32 lowercase hex characters");
     }
-    if (max_views.has_value() && *max_views < 1) {
-        return ApiResult::failure(0, "max_views must be a positive integer");
+    if (recipient_id <= 0) {
+        return ApiResult::failure(0, "recipient_id must be a positive user ID");
     }
-    (void)recipient_username;
-    return sharing_pending_result();
+    if (ttl_seconds <= 0 || ttl_seconds > notes::sharing::max_ttl_seconds) {
+        return ApiResult::failure(
+            0, "ttl_seconds must be between 1 and " +
+                   std::to_string(notes::sharing::max_ttl_seconds));
+    }
+
+    // Ensure user_id_ is populated (e.g. after resume).
+    if (user_id_ <= 0) {
+        UserInfo me;
+        const ApiResult auth_res = whoami(me);
+        if (!auth_res.ok) return auth_res;
+    }
+    if (recipient_id == user_id_) {
+        return ApiResult::failure(0, "recipient_id must differ from your own user ID");
+    }
+
+    const auto decoded_pub = notes::server::enc::base64_decode(recipient_public_b64);
+    if (!decoded_pub || decoded_pub->size() != 32) {
+        return ApiResult::failure(0, "recipient_public_b64 must be Base64 of a 32-byte X25519 key");
+    }
+
+    const fs::path ks = keystore_path();
+    if (!notes::crypto::load_key_local(ks.string(), note_id).has_value()) {
+        return ApiResult::failure(0, "local AES file key not found in keystore for note " + note_id);
+    }
+
+    const notes::sharing::ShareContext ctx{note_id, user_id_, recipient_id};
+    const auto payload =
+        notes::sharing::prepare_share_payload(ctx, recipient_public_b64, ks.string(), ttl_seconds);
+    if (!payload) {
+        return ApiResult::failure(
+            0, "failed to prepare share envelope (invalid recipient X25519 key or context)");
+    }
+
+    auto cli = make_http_client(config_);
+    auto res = cli.Post("/shares", bearer_headers(jwt_token_), payload->json_body,
+                        "application/json");
+    if (!res) return ApiResult::failure(0, network_error_message(config_, res.error()));
+    if (res->status == 401) return handle_unauthorized(extract_server_error(*res));
+    if (res->status != 201) return ApiResult::failure(res->status, extract_server_error(*res));
+
+    const json body = json::parse(res->body, nullptr, false);
+    if (body.is_discarded() || !body.is_object() ||
+        !body.contains("token") || !body["token"].is_string() ||
+        !body.contains("url") || !body["url"].is_string() ||
+        !body.contains("expires_at") || !body["expires_at"].is_number_integer()) {
+        return ApiResult::failure(res->status, "malformed POST /shares response from server");
+    }
+
+    out.token = body["token"].get<std::string>();
+    out.url = body["url"].get<std::string>();
+    out.note_id = note_id;
+    out.owner_id = user_id_;
+    out.recipient_id = recipient_id;
+    out.expires_at = body["expires_at"].get<std::int64_t>();
+    out.sender_public_b64 = payload->sender_public_b64;
+    return ApiResult::success(201);
 }
 
-ApiResult ClientSession::open_share(const std::string& token_or_path,
-                                    const fs::path& output_path,
-                                    ShareOpened& out) {
+ApiResult ClientSession::open_share(const std::string& token_or_url,
+                                    const std::string& expected_note_id,
+                                    std::int64_t expected_owner_id,
+                                    const std::string& expected_sender_public_b64,
+                                    const fs::path& output_path, ShareOpened& out,
+                                    bool consume_receive_key) {
     out = ShareOpened{};
-    const std::string token = extract_share_token(token_or_path);
+    if (!is_authenticated()) return ApiResult::failure(401, "not logged in");
+    if (!receive_keypair_) {
+        return ApiResult::failure(
+            0, "no active X25519 receive keypair in memory; generate a receive key first");
+    }
+    const std::string token = extract_share_token(token_or_url);
     if (token.empty()) return ApiResult::failure(0, "share token must not be empty");
+    if (!is_hex_string(expected_note_id, 32)) {
+        return ApiResult::failure(0, "expected_note_id must be 32 lowercase hex characters");
+    }
+    if (expected_owner_id <= 0) {
+        return ApiResult::failure(0, "expected_owner_id must be a positive user ID");
+    }
+    const auto decoded_sender = notes::server::enc::base64_decode(expected_sender_public_b64);
+    if (!decoded_sender || decoded_sender->size() != 32) {
+        return ApiResult::failure(
+            0, "expected_sender_public_b64 must be Base64 of a 32-byte X25519 key");
+    }
     if (output_path.empty()) return ApiResult::failure(0, "output_path must not be empty");
-    return sharing_pending_result();
+
+    if (user_id_ <= 0) {
+        UserInfo me;
+        const ApiResult auth_res = whoami(me);
+        if (!auth_res.ok) return auth_res;
+    }
+
+    auto cli = make_http_client(config_);
+    auto res = cli.Get("/shares/" + token, bearer_headers(jwt_token_));
+    if (!res) return ApiResult::failure(0, network_error_message(config_, res.error()));
+    if (res->status == 401) return handle_unauthorized(extract_server_error(*res));
+    if (res->status != 200) return ApiResult::failure(res->status, extract_server_error(*res));
+
+    const notes::sharing::ShareContext expected_ctx{expected_note_id, expected_owner_id, user_id_};
+    auto plaintext = notes::sharing::decrypt_shared_note(
+        res->body, receive_keypair_, expected_sender_public_b64, expected_ctx);
+    if (!plaintext) {
+        return ApiResult::failure(
+            0, "shared note verification or AES-256-GCM decryption failed "
+               "(mismatched sender key, context, or tampered ciphertext)");
+    }
+
+    if (output_path.has_parent_path()) {
+        std::error_code ec;
+        fs::create_directories(output_path.parent_path(), ec);
+    }
+    const bool written = notes::crypto::write_file_bytes(output_path.string(), *plaintext);
+    notes::crypto::secure_zero(*plaintext);
+    if (!written) {
+        return ApiResult::failure(0, "cannot write decrypted file to " + output_path.string());
+    }
+
+    // Per docs/SHARING.md step 4: destroy the ephemeral recipient keypair after successful open.
+    if (consume_receive_key) {
+        receive_keypair_.reset();
+    }
+
+    const json body = json::parse(res->body, nullptr, false);
+    if (!body.is_discarded() && body.is_object()) {
+        out.note_id = body.value("id", expected_note_id);
+        out.filename = body.value("filename", std::string{});
+        out.owner_id = body.value("owner_id", expected_owner_id);
+        out.recipient_id = body.value("recipient_id", user_id_);
+        out.size = body.value("size", std::int64_t{0});
+        out.expires_at = body.value("expires_at", std::int64_t{0});
+    }
+    return ApiResult::success(200);
 }
 
-ApiResult ClientSession::revoke_share(const std::string& token_or_path) {
+ApiResult ClientSession::revoke_share(const std::string& token_or_url) {
     if (!is_authenticated()) return ApiResult::failure(401, "not logged in");
-    const std::string token = extract_share_token(token_or_path);
+    const std::string token = extract_share_token(token_or_url);
     if (token.empty()) return ApiResult::failure(0, "share token must not be empty");
-    return sharing_pending_result();
+
+    auto cli = make_http_client(config_);
+    auto res = cli.Delete("/shares/" + token, bearer_headers(jwt_token_));
+    if (!res) return ApiResult::failure(0, network_error_message(config_, res.error()));
+    if (res->status == 401) return handle_unauthorized(extract_server_error(*res));
+    if (res->status != 204) return ApiResult::failure(res->status, extract_server_error(*res));
+    return ApiResult::success(204);
 }
 
 }  // namespace notes::client

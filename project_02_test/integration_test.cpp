@@ -1,13 +1,19 @@
 // End-to-end integration tests driving a real NoteServer on a random port via ClientSession.
-// Covers: health, registration/login errors, per-user session & keystore isolation,
-// text & binary note upload -> list -> download (byte-for-byte AES-256-GCM verification) -> delete,
-// expired JWT handling, unreachable server resilience, CLI flag parsing, and sharing stub guards
-// (ready to expand once notes::sharing is merged onto main).
+// Covers all 4 modules together (server + crypto + sharing + client):
+//   - CLI flag parsing & unreachable server resilience
+//   - Registration, login, duplicate/wrong-password errors, per-user session & keystore isolation
+//   - Text & binary note upload -> list -> download (byte-for-byte AES-256-GCM) -> delete
+//   - E2EE note sharing Alice -> Bob (X25519 + HKDF-SHA256 + AES-256-GCM envelope)
+//   - Security rejections: unauthorized third user Charlie (404), forged sender public key / MITM,
+//     wrong expected context, non-owner revoke denied (404), owner revoke (204 -> 410),
+//     TTL expiry (410), and source note deletion cascade (404)
+//   - Expired JWT auto-cleanup
 #include "notes/client.hpp"
 #include "notes/crypto.hpp"
 #include "notes/server.hpp"
 #include "notes/server/app.hpp"
 #include "notes/server/encoding.hpp"
+#include "notes/sharing.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -271,7 +277,139 @@ TEST(notes_e2ee_upload_list_download_delete_and_ownership) {
     CHECK_EQ(alice.delete_note(text_meta.id).http_status, 404);
 }
 
-// ---- Expired JWT handling & input error cases -------------------------------------------
+// ---- E2EE Sharing: Alice -> Bob + Charlie denied + MITM/tamper + Revoke + Expiry + Cascade
+TEST(sharing_e2ee_alice_to_bob_and_security_controls) {
+    IntegrationEnv env;
+    ClientSession alice(env.client_cfg("alice_dir"));
+    ClientSession bob(env.client_cfg("bob_dir"));
+    ClientSession charlie(env.client_cfg("charlie_dir"));
+
+    CHECK(alice.register_user("alice", "AlicePass123!").ok);
+    CHECK(alice.login("alice", "AlicePass123!").ok);
+    CHECK(bob.register_user("bob", "BobSecret456!").ok);
+    CHECK(bob.login("bob", "BobSecret456!").ok);
+    CHECK(charlie.register_user("charlie", "CharliePass789!").ok);
+    CHECK(charlie.login("charlie", "CharliePass789!").ok);
+
+    // Alice uploads a binary note (contains NUL and high bytes).
+    const fs::path work = env.root / "share_files";
+    fs::create_directories(work);
+    std::vector<uint8_t> secret_bytes(513);
+    for (std::size_t i = 0; i < secret_bytes.size(); ++i) {
+        secret_bytes[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+    }
+    const fs::path src_file = work / "blueprint.bin";
+    CHECK(notes::crypto::write_file_bytes(src_file.string(), secret_bytes));
+
+    NoteSummary note;
+    CHECK(alice.upload_note(src_file, note).ok);
+
+    // Step 1: Bob generates his one-time in-memory X25519 receive keypair.
+    std::string bob_pub_b64;
+    CHECK(bob.prepare_receive_key(bob_pub_b64).ok);
+    CHECK(bob.has_receive_key());
+    CHECK(!bob_pub_b64.empty());
+
+    // Local validation checks on create_share
+    ShareCreated bad_share;
+    CHECK(!alice.create_share(note.id, alice.current_user_id(), bob_pub_b64, 300, bad_share).ok);
+    CHECK(!alice.create_share(note.id, bob.current_user_id(), bob_pub_b64, 0, bad_share).ok);
+    CHECK(!alice
+               .create_share(note.id, bob.current_user_id(), bob_pub_b64,
+                             notes::sharing::max_ttl_seconds + 1, bad_share)
+               .ok);
+
+    // Step 2 & 3: Alice creates an E2EE share for Bob (TTL = 600s).
+    ShareCreated created;
+    const ApiResult create_res =
+        alice.create_share(note.id, bob.current_user_id(), bob_pub_b64, 600, created);
+    CHECK(create_res.ok);
+    CHECK_EQ(create_res.http_status, 201);
+    CHECK_EQ(created.token.size(), 64u);
+    CHECK_EQ(created.url, "/shares/" + created.token);
+    CHECK_EQ(created.owner_id, alice.current_user_id());
+    CHECK_EQ(created.recipient_id, bob.current_user_id());
+    CHECK(!created.sender_public_b64.empty());
+
+    // Third user Charlie trying to open Bob's share -> 404 (server hides existence from non-recipients).
+    std::string charlie_pub;
+    CHECK(charlie.prepare_receive_key(charlie_pub).ok);
+    ShareOpened charlie_opened;
+    const ApiResult charlie_try = charlie.open_share(
+        created.url, note.id, alice.current_user_id(), created.sender_public_b64,
+        work / "charlie_out.bin", charlie_opened);
+    CHECK(!charlie_try.ok);
+    CHECK_EQ(charlie_try.http_status, 404);
+    CHECK(!fs::exists(work / "charlie_out.bin"));
+
+    // MITM / out-of-band mismatch: if Bob is given a forged sender public key, decryption is refused
+    // and Bob's receive key remains alive until a valid open or explicit reset.
+    ShareOpened forged_opened;
+    const ApiResult forged_try = bob.open_share(
+        created.url, note.id, alice.current_user_id(), charlie_pub, work / "forged_out.bin",
+        forged_opened);
+    CHECK(!forged_try.ok);
+    CHECK(bob.has_receive_key());
+    CHECK(!fs::exists(work / "forged_out.bin"));
+
+    // Step 4: Bob opens the share with the verified sender public key & context -> byte-exact match!
+    const fs::path bob_out = work / "bob_received.bin";
+    ShareOpened opened;
+    const ApiResult open_res = bob.open_share(
+        "http://127.0.0.1:" + std::to_string(env.port) + created.url, note.id,
+        alice.current_user_id(), created.sender_public_b64, bob_out, opened);
+    CHECK(open_res.ok);
+    CHECK_EQ(open_res.http_status, 200);
+    CHECK_EQ(opened.note_id, note.id);
+    CHECK_EQ(opened.filename, std::string("blueprint.bin"));
+    CHECK_EQ(opened.owner_id, alice.current_user_id());
+    // Receive keypair was automatically destroyed after one successful open.
+    CHECK(!bob.has_receive_key());
+
+    const auto bob_bytes = notes::crypto::read_file_bytes(bob_out.string());
+    CHECK(bob_bytes.has_value());
+    if (bob_bytes) {
+        CHECK(*bob_bytes == secret_bytes);
+    }
+
+    // Step 5 (Revoke): Bob cannot revoke Alice's share (404); Alice revokes (204).
+    CHECK_EQ(bob.revoke_share(created.url).http_status, 404);
+    CHECK_EQ(alice.revoke_share(created.token).http_status, 204);
+    // Re-revoking an already revoked share -> 404
+    CHECK_EQ(alice.revoke_share(created.token).http_status, 404);
+
+    // After revocation, Bob (even with a fresh key) gets 410 Gone from the server.
+    std::string bob_pub2;
+    CHECK(bob.prepare_receive_key(bob_pub2).ok);
+    const ApiResult after_revoke = bob.open_share(
+        created.url, note.id, alice.current_user_id(), created.sender_public_b64,
+        work / "after_revoke.bin", opened);
+    CHECK(!after_revoke.ok);
+    CHECK_EQ(after_revoke.http_status, 410);
+
+    // Expiry test: Alice creates a 1-second TTL share, waits >1s -> Bob receives 410 Gone.
+    ShareCreated short_share;
+    CHECK(alice.create_share(note.id, bob.current_user_id(), bob_pub2, 1, short_share).ok);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+    const ApiResult expired_open = bob.open_share(
+        short_share.url, note.id, alice.current_user_id(), short_share.sender_public_b64,
+        work / "expired.bin", opened);
+    CHECK(!expired_open.ok);
+    CHECK_EQ(expired_open.http_status, 410);
+
+    // Cascade deletion test: Alice creates a valid share, then deletes the underlying note -> 404.
+    ShareCreated cascade_share;
+    CHECK(alice.create_share(note.id, bob.current_user_id(), bob_pub2, 600, cascade_share).ok);
+    CHECK_EQ(alice.delete_note(note.id).http_status, 204);
+    CHECK_EQ(alice.download_note(note.id, work / "deleted_dl.bin").http_status, 404);
+    const ApiResult cascade_open = bob.open_share(
+        cascade_share.url, note.id, alice.current_user_id(), cascade_share.sender_public_b64,
+        work / "cascade.bin", opened);
+    CHECK(!cascade_open.ok);
+    CHECK_EQ(cascade_open.http_status, 404);
+}
+
+// ---- Expired JWT handling ---------------------------------------------------------------
 TEST(expired_jwt_clears_session_cleanly) {
     IntegrationEnv env(/*token_ttl=*/1);
     ClientSession alice(env.client_cfg());
@@ -316,32 +454,6 @@ TEST(unreachable_server_returns_error_without_crash) {
 
     std::error_code ec;
     fs::remove_all(tmp, ec);
-}
-
-// ---- Sharing contract guard on current branch -------------------------------------------
-TEST(sharing_stub_reports_pending_cleanly_while_unmerged) {
-    IntegrationEnv env;
-    ClientSession alice(env.client_cfg());
-    CHECK(alice.register_user("alice", "AlicePass123!").ok);
-    CHECK(alice.login("alice", "AlicePass123!").ok);
-
-    if (!is_sharing_supported()) {
-        ShareCreated created;
-        // Local parameter validation still runs even before sharing is merged.
-        CHECK_EQ(alice.create_share("", "bob", 60, std::nullopt, created).http_status, 0);
-        CHECK_EQ(alice.create_share("0123456789abcdef0123456789abcdef", "bob", 0, std::nullopt,
-                                    created)
-                     .http_status,
-                 0);
-        const ApiResult pending = alice.create_share("0123456789abcdef0123456789abcdef", "bob",
-                                                     3600, 2, created);
-        CHECK(!pending.ok);
-        CHECK_EQ(pending.http_status, 501);
-
-        ShareOpened opened;
-        CHECK_EQ(alice.open_share("dummy_token", env.root / "out.txt", opened).http_status, 501);
-        CHECK_EQ(alice.revoke_share("dummy_token").http_status, 501);
-    }
 }
 
 int main(int argc, char** argv) {

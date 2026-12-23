@@ -1,6 +1,6 @@
-# Client & Integration Guide (Lab02)
+# Client & Integration Guide (Lab02 — Khang)
 
-Tài liệu mô tả kiến trúc, cách build/chạy giao diện CLI và bộ kiểm thử tích hợp của module `notes::client`.
+Tài liệu mô tả kiến trúc, cách build/chạy giao diện CLI, luồng tích hợp đầu-cuối (4 module `server` + `crypto` + `sharing` + `client`) và hướng dẫn đóng gói bài nộp.
 - Header: `include/notes/client.hpp`
 - Cài đặt lõi: `src/client/client.cpp`
 - Menu CLI: `src/client/main.cpp`
@@ -8,22 +8,37 @@ Tài liệu mô tả kiến trúc, cách build/chạy giao diện CLI và bộ k
 
 ---
 
-## 1. Hướng dẫn Build & Chạy
+## 1. Hướng dẫn Build, Kiểm thử & Chạy CLI
 
-Từ thư mục gốc repo `secure-note-sharing` (hoặc `project_02_source`):
-
+### Yêu cầu môi trường (Ubuntu / Debian / WSL)
 ```sh
-# Biên dịch server, client và chạy toàn bộ bộ test (smoke, server, crypto, integration)
-make test
-
-# Khởi động Server ở terminal 1
-./build/server --host 127.0.0.1 --port 8080 --data ./data
-
-# Khởi động Client ở terminal 2 (mặc định lưu dữ liệu ở ./client_data)
-./build/client --host 127.0.0.1 --port 8080 --dir ./client_data
+sudo apt update && sudo apt install -y build-essential libssl-dev libsqlite3-dev
 ```
 
-Có thể mở nhiều cửa sổ terminal chạy `./build/client` trên cùng một máy: mỗi tài khoản được cô lập hoàn toàn trong thư mục con `<dir>/<username>/` (quyền `0700`/`0600` trên POSIX), không ghi đè khóa của nhau.
+### Build và chạy đầy đủ 5 bộ test
+Từ thư mục gốc repo `secure-note-sharing` (hoặc bên trong `project_02_source`):
+```sh
+make test
+```
+Lệnh `make test` biên dịch sạch với `-std=c++17 -Wall -Wextra -Wpedantic` và chạy tuần tự cả 5 bộ kiểm thử:
+1. `smoke_test`: kiểm tra liên kết 4 module.
+2. `server_test`: kiểm thử PBKDF2, JWT HS256, SQLite storage, `/auth/*` & `/notes/*`.
+3. `sharing_test`: kiểm thử X25519, HKDF-SHA256, bọc khóa AES-256-GCM và `/shares/*`.
+4. `crypto_test`: kiểm thử mã hóa/giải mã file AES-256-GCM và local keystore.
+5. `integration_test`: kiểm thử tích hợp end-to-end qua `ClientSession` (Alice, Bob, Charlie) với server thật trên port ngẫu nhiên.
+
+### Chạy ứng dụng thực tế (2 terminal Client + 1 terminal Server)
+```sh
+# Terminal 1 — Khởi động Server
+./build/server --host 127.0.0.1 --port 8080 --data ./data
+
+# Terminal 2 — Client cho Alice
+./build/client --host 127.0.0.1 --port 8080 --dir ./client_data_alice
+
+# Terminal 3 — Client cho Bob
+./build/client --host 127.0.0.1 --port 8080 --dir ./client_data_bob
+```
+*(Ngay cả khi dùng chung `--dir ./client_data`, dữ liệu của mỗi user vẫn được tách riêng vào thư mục con `<dir>/<username>/` với quyền `0700`/`0600` trên POSIX).*
 
 ---
 
@@ -31,15 +46,14 @@ Có thể mở nhiều cửa sổ terminal chạy `./build/client` trên cùng m
 
 1. **`ClientSession` (`client.hpp` / `client.cpp`)**:
    - Độc lập hoàn toàn với `std::cin` / `std::cout`; mọi thao tác trả về `ApiResult { ok, http_status, error }`.
-   - Quản lý vòng đời JWT trong RAM (xóa bằng `OPENSSL_cleanse` khi `logout()` hoặc hủy đối tượng) và lưu phiên tại `<dir>/<username>/session.json`.
-   - Tự động kiểm tra lại phiên bằng `GET /auth/me` khi khởi động (`resume_saved_session()`); nếu token hết hạn (`401 token expired`), tự động thu dọn session cũ để người dùng đăng nhập lại mà không crash.
-   - Kết nối trực tiếp với `notes::crypto` (`prepare_upload_payload`, `save_key_local`, `load_key_local`, `delete_key_local`, `decrypt_downloaded_note`, `decrypt_aes_gcm`, `secure_zero`).
+   - Quản lý JWT trong RAM (xóa bằng `OPENSSL_cleanse` khi `logout()` hoặc hủy đối tượng) và lưu phiên tại `<dir>/<username>/session.json`.
+   - Tự động kiểm tra lại phiên bằng `GET /auth/me` khi khởi động (`resume_saved_session()`); nếu token hết hạn (`401 token expired`), tự động xóa session cũ để người dùng đăng nhập lại mà không crash.
+   - Kết nối trực tiếp với `notes::crypto` (Phúc) và `notes::sharing` (My).
 
 2. **Interactive CLI (`src/client/main.cpp`)**:
-   - Tách riêng 2 trạng thái menu:
-     - **Chưa đăng nhập**: `1. Register`, `2. Login`, `3. Check server health`, `0. Exit`.
-     - **Đã đăng nhập**: `1. Whoami`, `2. Key fingerprint`, `3. Upload note`, `4. List notes`, `5. Download & decrypt`, `6. Delete note`, `7. Share note`, `8. Open shared link`, `9. Revoke share`, `10. Logout`, `0. Exit`.
-   - Chuẩn hóa input, kiểm tra số nguyên dương cho port/TTL/max_views, xóa mật khẩu khỏi RAM ngay sau khi gửi request.
+   - **Menu chưa đăng nhập**: `1. Register`, `2. Login`, `3. Check server health`, `0. Exit`.
+   - **Menu đã đăng nhập**:
+     `1. Whoami / Session info` · `2. Generate X25519 receive key` · `3. Upload encrypted note` · `4. List my notes` · `5. Download & decrypt note` · `6. Delete note` · `7. Share note (E2EE)` · `8. Open shared note link` · `9. Revoke share link` · `10. Logout` · `0. Exit`.
 
 ---
 
@@ -49,52 +63,43 @@ Có thể mở nhiều cửa sổ terminal chạy `./build/client` trên cùng m
 client_data/
 ├── active_user.txt            # Username đăng nhập gần nhất để resume phiên
 ├── alice/                     # Thư mục riêng của Alice (mode 0700)
-│   ├── session.json           # JWT hiện hành (mode 0600, bị xóa khi logout)
-│   ├── keystore.json          # Map note_id -> Base64(32-byte AES-256 key)
-│   └── identity.json          # Cặp khóa Ed25519 + X25519 (khi bật module sharing)
-└── bob/                       # Thư mục riêng của Bob (cô lập với Alice)
+│   ├── session.json           # JWT hiện hành (mode 0600, ghi đè "{}" và xóa khi logout)
+│   └── keystore.json          # Map note_id -> Base64(32-byte AES-256 file key)
+└── bob/                       # Thư mục riêng của Bob
     ├── session.json
     └── keystore.json
 ```
-
-> **Lưu ý Git**: Đảm bảo không commit `client_data/`, `data/`, `build/` lên repository.
-
----
-
-## 4. Luồng mã hóa & Tương thích Metadata với `notes::crypto`
-
-Qua kiểm tra trực tiếp `src/crypto/crypto.cpp`:
-- Khi upload (`prepare_upload_payload(file_path, filename)`):
-  - Sinh khóa ngẫu nhiên `key` 32 byte (`RAND_bytes`) và `nonce` 12 byte cho từng tập tin.
-  - Mã hóa **AES-256-GCM** với **AAD = các byte của `filename`**.
-  - Đóng gói JSON gửi `POST /notes`:
-    ```json
-    {
-      "filename": "report.pdf",
-      "ciphertext": "<Base64>",
-      "metadata": {
-        "alg": "AES-256-GCM",
-        "nonce": "<Base64 12B>",
-        "tag": "<Base64 16B>"
-      }
-    }
-    ```
-  - Server chỉ nhận ciphertext + metadata, trả về `note.id` (32 ký tự hex). Client lưu `note.id -> key` vào `keystore.json` rồi gọi `secure_zero(payload->key)`.
-- Khi giải mã note chia sẻ (`decrypt_shared_note_payload` trong `src/client/client.cpp`):
-  - Đọc đúng `note.filename` làm AAD, giải Base64 cho `ciphertext`, `metadata.nonce` và `metadata.tag`, gọi `notes::crypto::decrypt_aes_gcm(encrypted, file_key, aad)`, ghi ra đĩa bằng `write_file_bytes` và xóa sạch cả `file_key` lẫn buffer plaintext bằng `secure_zero`.
+> **Lưu ý bảo mật khóa nhận X25519 (`receive_keypair_`)**: Theo đúng thiết kế trong `docs/SHARING.md`, cặp khóa X25519 của người nhận **chỉ tồn tại trong RAM** (`EVP_PKEY` unique_ptr), không bao giờ ghi xuống đĩa và tự động bị hủy (`receive_keypair_.reset()`) ngay sau khi giải mã xong 1 share hoặc khi logout.
 
 ---
 
-## 5. Trạng thái tích hợp & Điểm nối chờ module `sharing`
+## 4. Quy trình Chia sẻ E2EE 5 bước (khớp 100% `docs/SHARING.md`)
 
-| Thành phần | Trạng thái trên `feature/client` hiện tại | Ghi chú |
-|---|---|---|
-| `GET /health`, `POST /auth/register`, `POST /auth/login`, `GET /auth/me` | **Hoàn chỉnh & đã pass test** | Tự động thu hồi JWT hết hạn |
-| `POST /notes`, `GET /notes`, `GET /notes/:id`, `DELETE /notes/:id` + `notes::crypto` | **Hoàn chỉnh & đã pass test** | Kiểm thử byte-for-byte cả file text và nhị phân |
-| Khung hàm giải mã payload chia sẻ (`decrypt_shared_note_payload`) | **Đã viết sẵn khớp 100% `crypto.cpp`** | Xác thực GCM tag + AAD = `filename` |
-| Gọi `notes::sharing` & routes `/keys/*`, `/shares/*` | **Đang để stub trả `HTTP 501` an toàn** | Chờ nhánh `sharing` được duyệt & merge vào `main` |
+Do X25519 thuần không tự xác thực danh tính và server không đóng vai trò CA phân phối khóa công khai, hai bên xác thực khóa công khai qua kênh ngoài băng tần (out-of-band):
 
-### Checklist nối nốt sau khi `sharing` được merge vào `main`
-1. Merge `main` mới vào `feature/client`.
-2. Thay 6 hàm stub cuối `src/client/client.cpp` (`ensure_identity_keys`, `my_fingerprint`, `peer_fingerprint`, `create_share`, `open_share`, `revoke_share`) bằng lời gọi tới `notes::sharing` (`generate_identity_keypair`, `seal_file_key`, `open_file_key`...) và gọi `decrypt_shared_note_payload(...)` đã viết sẵn.
-3. Mở rộng test case cuối trong `project_02_test/integration_test.cpp` cho kịch bản Alice $\rightarrow$ Bob (`max_views`, TTL hết hạn `410`, Charlie `403`, revoke `410`, xóa note gốc `404`).
+1. **Bob (Menu 2 — `prepare_receive_key`)**: Xác nhận `user_id` qua `GET /auth/me`, gọi `sharing::generate_keypair()` tạo cặp khóa X25519 trong RAM, xuất `{recipient_id, recipient_public_b64}` gửi cho Alice qua kênh xác thực. Giữ client mở để đợi nhận link.
+2. **Alice (Menu 3 — `upload_note`)**: Mã hóa tập tin bằng `crypto::prepare_upload_payload` (AES-256-GCM, khóa 256-bit mới, `AAD = filename`), gửi `POST /notes`, lưu khóa vào `keystore.json` và `secure_zero` khóa trong RAM.
+3. **Alice (Menu 7 — `create_share`)**: Lập `ShareContext{note_id, alice_id, bob_id}`, gọi `sharing::prepare_share_payload(...)` (tự đọc `file_key` từ `keystore.json`, sinh khóa X25519 tạm cho người gửi, dẫn xuất `session_key` bằng HKDF-SHA256 và bọc `file_key` bằng AES-256-GCM), gửi `POST /shares` (TTL `1..2592000` giây). Gửi `{share_url, note_id, sender_id, sender_public_b64}` cho Bob qua kênh xác thực.
+4. **Bob (Menu 8 — `open_share`)**: Gọi `GET /shares/:token` kèm JWT của Bob, truyền response + `receive_keypair_` + `expected_sender_public_b64` + `ShareContext` vào `sharing::decrypt_shared_note(...)`. Nếu cả 2 tầng xác thực GCM (envelope khóa + nội dung tập tin với `AAD = filename`) thành công, ghi plaintext ra file đích, gọi `crypto::secure_zero` xóa vùng đệm và hủy ngay `receive_keypair_`.
+5. **Alice (Menu 9 — `revoke_share` / Menu 6 — `delete_note`)**: Thu hồi quyền truy cập share bằng `DELETE /shares/:token` (`204`, lần truy cập sau của Bob nhận `410 Gone`) hoặc xóa note gốc bằng `DELETE /notes/:id` (SQLite `ON DELETE CASCADE` tự xóa mọi share liên quan, truy cập sau nhận `404`).
+
+---
+
+## 5. Hướng dẫn đóng gói bài nộp (`.zip`)
+
+Theo quy định nộp bài Lab02, file nén `.zip` chỉ bao gồm **đúng 3 thư mục** sạch (`project_02_source`, `project_02_report`, `project_02_test`), **tuyệt đối không** kèm thư mục/file sinh ra lúc chạy (`build/`, `data/`, `client_data/`, `*.o`, `*.d`, `*.db`, `.DS_Store`):
+
+```sh
+# Chạy từ thư mục gốc secure-note-sharing:
+make clean
+rm -rf build data client_data client-data project_02_source/build project_02_source/data project_02_source/client_data
+
+zip -r project_02.zip project_02_source project_02_report project_02_test \
+    -x "*/build/*" "*/data/*" "*/client_data/*" "*/client-data/*" \
+       "*.o" "*.d" "*.exe" "*.db" "*/.DS_Store"
+```
+
+Kiểm tra nhanh nội dung gói nộp trước khi gửi:
+```sh
+unzip -l project_02.zip
+```

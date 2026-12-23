@@ -68,11 +68,15 @@ $(BUILD)/sharing_test: $(BUILD)/obj/test/sharing_test.o $(MODULE_OBJ)
 $(BUILD)/crypto_test: $(BUILD)/obj/test/crypto_test.o $(call obj,$(CRYPTO_SRC) $(SRC)/server/encoding.cpp)
 	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
 
-test: all $(BUILD)/smoke_test $(BUILD)/server_test $(BUILD)/sharing_test $(BUILD)/crypto_test
+$(BUILD)/integration_test: $(BUILD)/obj/test/integration_test.o $(MODULE_OBJ)
+	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+test: all $(BUILD)/smoke_test $(BUILD)/server_test $(BUILD)/sharing_test $(BUILD)/crypto_test $(BUILD)/integration_test
 	$(BUILD)/smoke_test
 	$(BUILD)/server_test
 	$(BUILD)/sharing_test
 	$(BUILD)/crypto_test
+	$(BUILD)/integration_test
 	$(BUILD)/server --version
 	$(BUILD)/client --version
 

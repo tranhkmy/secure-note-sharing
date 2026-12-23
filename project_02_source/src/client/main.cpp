@@ -122,24 +122,27 @@ void action_whoami(ClientSession& session) {
         std::cout << "[OK] Active session: user='" << info.username << "', id=" << info.id << '\n'
                   << "     Profile dir : " << session.user_dir().string() << '\n'
                   << "     Keystore    : " << session.keystore_path().string() << '\n'
-                  << "     Sharing E2EE: "
-                  << (is_sharing_supported() ? "enabled" : "pending sharing module merge")
-                  << '\n';
+                  << "     Receive key : ";
+        const auto pub = session.current_receive_public_b64();
+        if (pub) {
+            std::cout << "READY in RAM (" << *pub << ")\n";
+        } else {
+            std::cout << "none (choose option 2 before receiving a share)\n";
+        }
     } else {
         print_result_error(r);
     }
 }
 
-void action_fingerprint(ClientSession& session) {
-    std::string target;
-    if (!read_line("Leave blank for your own key, or enter peer username: ", target)) return;
-    std::string fp;
-    const ApiResult r =
-        target.empty() ? session.my_fingerprint(fp) : session.peer_fingerprint(target, fp);
+void action_prepare_receive_key(ClientSession& session) {
+    std::string pub_b64;
+    const ApiResult r = session.prepare_receive_key(pub_b64);
     if (r.ok) {
-        std::cout << "[OK] Ed25519 fingerprint ("
-                  << (target.empty() ? session.current_username() : target) << "):\n     " << fp
-                  << '\n';
+        std::cout << "[OK] Generated fresh in-memory X25519 receive keypair.\n"
+                  << "     Send BOTH values below to the sender over a verified channel:\n"
+                  << "     Recipient user ID    : " << session.current_user_id() << '\n'
+                  << "     Recipient public key : " << pub_b64 << '\n'
+                  << "     (Keep this client open until you open the share link!)\n";
     } else {
         print_result_error(r);
     }
@@ -215,15 +218,24 @@ void action_delete(ClientSession& session) {
 
 void action_create_share(ClientSession& session) {
     std::string note_id;
-    std::string recipient;
+    std::string recipient_id_str;
+    std::string recipient_pub_b64;
     std::string ttl_str;
-    std::string max_views_str;
-    if (!read_line("Note ID to share: ", note_id)) return;
-    if (!read_line("Recipient username: ", recipient)) return;
-    if (!read_line("TTL in seconds (1..604800, default 3600): ", ttl_str)) return;
-    if (!read_line("Max views (blank = unlimited): ", max_views_str)) return;
+    if (!read_line("Note ID (32 hex) to share: ", note_id)) return;
+    if (!read_line("Recipient numeric user ID (from recipient's option 2): ", recipient_id_str)) {
+        return;
+    }
+    if (!read_line("Recipient X25519 public key (Base64, out-of-band): ", recipient_pub_b64)) {
+        return;
+    }
+    if (!read_line("TTL in seconds (1..2592000, default 600): ", ttl_str)) return;
 
-    std::int64_t ttl = 3600;
+    const auto recipient_id = parse_positive_int(recipient_id_str);
+    if (!recipient_id) {
+        std::cout << "[ERROR] Recipient user ID must be a positive integer.\n";
+        return;
+    }
+    std::int64_t ttl = 600;
     if (!ttl_str.empty()) {
         const auto parsed_ttl = parse_positive_int(ttl_str);
         if (!parsed_ttl) {
@@ -232,61 +244,80 @@ void action_create_share(ClientSession& session) {
         }
         ttl = *parsed_ttl;
     }
-    std::optional<std::int64_t> max_views;
-    if (!max_views_str.empty()) {
-        max_views = parse_positive_int(max_views_str);
-        if (!max_views) {
-            std::cout << "[ERROR] Max views must be a positive integer.\n";
-            return;
-        }
-    }
 
     ShareCreated created;
-    const ApiResult r = session.create_share(note_id, recipient, ttl, max_views, created);
+    const ApiResult r =
+        session.create_share(note_id, *recipient_id, recipient_pub_b64, ttl, created);
     if (r.ok) {
-        std::cout << "[OK] Share created!\n"
-                  << "     Token      : " << created.share_token << '\n'
-                  << "     Path       : " << created.share_path << '\n'
-                  << "     Expires at : " << format_unix_time(created.expires_at) << '\n';
+        std::cout << "[OK] Encrypted share created!\n"
+                  << "     Send ALL 4 items below to the recipient over a verified channel:\n"
+                  << "     1. Share URL         : http://" << session.config().host << ':'
+                  << session.config().port << created.url << '\n'
+                  << "        (Share token)     : " << created.token << '\n'
+                  << "     2. Note ID           : " << created.note_id << '\n'
+                  << "     3. Sender user ID    : " << created.owner_id << '\n'
+                  << "     4. Sender public key : " << created.sender_public_b64 << '\n'
+                  << "     Expires at           : " << format_unix_time(created.expires_at) << '\n';
     } else {
         print_result_error(r);
     }
 }
 
 void action_open_share(ClientSession& session) {
-    std::string token;
+    if (!session.has_receive_key()) {
+        std::cout << "[ERROR] No in-memory X25519 receive keypair active.\n"
+                  << "        Use option 2 first to generate a keypair for the sender.\n";
+        return;
+    }
+
+    std::string token_or_url;
+    std::string expected_note_id;
+    std::string expected_owner_str;
+    std::string expected_sender_pub;
     std::string out_path;
-    if (!read_line("Share token or /shares/<token>: ", token)) return;
+    if (!read_line("Share URL or 64-hex token: ", token_or_url)) return;
+    if (!read_line("Expected Note ID (32 hex, from sender): ", expected_note_id)) return;
+    if (!read_line("Expected Sender user ID (from sender): ", expected_owner_str)) return;
+    if (!read_line("Expected Sender X25519 public key (Base64, from sender): ",
+                   expected_sender_pub)) {
+        return;
+    }
     if (!read_line("Output file path for decrypted note: ", out_path)) return;
 
+    const auto expected_owner_id = parse_positive_int(expected_owner_str);
+    if (!expected_owner_id) {
+        std::cout << "[ERROR] Expected Sender user ID must be a positive integer.\n";
+        return;
+    }
+
     ShareOpened opened;
-    const ApiResult r = session.open_share(token, out_path, opened);
+    const ApiResult r = session.open_share(token_or_url, expected_note_id, *expected_owner_id,
+                                           expected_sender_pub, out_path, opened);
     if (r.ok) {
-        std::cout << "[OK] Shared note verified & decrypted to '" << out_path << "'.\n"
-                  << "     From       : " << opened.owner_username << '\n'
-                  << "     Filename   : " << opened.filename << '\n';
-        if (opened.views_left.has_value()) {
-            std::cout << "     Views left : " << *opened.views_left << '\n';
-        }
+        std::cout << "[OK] Shared note authenticated & decrypted to '" << out_path << "'.\n"
+                  << "     Note ID    : " << opened.note_id << '\n'
+                  << "     Filename   : " << opened.filename << '\n'
+                  << "     Sender ID  : " << opened.owner_id << '\n'
+                  << "     Expires at : " << format_unix_time(opened.expires_at) << '\n'
+                  << "     (In-memory receive keypair destroyed; generate a new one for next share.)\n";
     } else {
         print_result_error(r);
     }
 }
 
 void action_revoke_share(ClientSession& session) {
-    std::string token;
-    if (!read_line("Share token or /shares/<token> to revoke: ", token)) return;
-    const ApiResult r = session.revoke_share(token);
+    std::string token_or_url;
+    if (!read_line("Share URL or 64-hex token to revoke: ", token_or_url)) return;
+    const ApiResult r = session.revoke_share(token_or_url);
     if (r.ok) {
-        std::cout << "[OK] Share revoked.\n";
+        std::cout << "[OK] Share revoked (HTTP 204).\n";
     } else {
         print_result_error(r);
     }
 }
 
 int run_interactive(ClientSession& session) {
-    // Non-interactive stdin (e.g., `make test` running `./build/client` with EOF or empty pipe):
-    // exit cleanly when stdin immediately hits EOF without printing infinite menus.
+    // Non-interactive stdin (e.g., running `./build/client` with EOF): exit cleanly.
     if (std::cin.peek() == std::char_traits<char>::eof()) {
         std::cout << status() << '\n';
         return 0;
@@ -294,7 +325,8 @@ int run_interactive(ClientSession& session) {
 
     const ApiResult resumed = session.resume_saved_session();
     if (resumed.ok) {
-        std::cout << "[INFO] Resumed saved session as '" << session.current_username() << "'.\n";
+        std::cout << "[INFO] Resumed saved session as '" << session.current_username() << "' (id="
+                  << session.current_user_id() << ").\n";
     }
 
     while (true) {
@@ -329,7 +361,7 @@ int run_interactive(ClientSession& session) {
                       << session.current_user_id() << ")\n"
                       << "========================================\n"
                       << "  1. Whoami / Session info\n"
-                      << "  2. Key fingerprint (mine / peer)\n"
+                      << "  2. Generate X25519 receive key (for incoming share)\n"
                       << "  3. Upload encrypted note\n"
                       << "  4. List my notes\n"
                       << "  5. Download & decrypt note\n"
@@ -347,7 +379,7 @@ int run_interactive(ClientSession& session) {
             if (choice == "1") {
                 action_whoami(session);
             } else if (choice == "2") {
-                action_fingerprint(session);
+                action_prepare_receive_key(session);
             } else if (choice == "3") {
                 action_upload(session);
             } else if (choice == "4") {
@@ -364,7 +396,7 @@ int run_interactive(ClientSession& session) {
                 action_revoke_share(session);
             } else if (choice == "10") {
                 session.logout();
-                std::cout << "[OK] Logged out and cleared local session token.\n";
+                std::cout << "[OK] Logged out, wiped receive key, and cleared local session token.\n";
             } else if (choice == "0") {
                 break;
             } else {
