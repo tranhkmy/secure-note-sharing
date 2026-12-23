@@ -107,29 +107,14 @@ curl -s localhost:8080/notes -H "Authorization: Bearer $TOKEN"
 
 ## For the other modules
 
-**Client (Phúc).** `third_party/httplib.h` also contains an HTTP client: `httplib::Client cli("127.0.0.1", 8080);`.
+**Client (Khang).** `third_party/httplib.h` also contains an HTTP client: `httplib::Client cli("127.0.0.1", 8080);`.
 JSON via `nlohmann/json.hpp`. Base64 helpers: `notes::server::enc::base64_encode/decode`
 in `include/notes/server/encoding.hpp` (only needs libcrypto).
 
-**Encryption (My).** Put whatever is needed to decrypt into `metadata` (it is opaque to the server).
+**Encryption (Phúc).** Put whatever is needed to decrypt into `metadata` (it is opaque to the server).
 Recommended: AES-256-GCM, random 12-byte nonce per note, random 256-bit key per note.
 
-**Sharing (Khang).** Add routes to the same server instead of starting a second one:
-```cpp
-// e.g. in src/sharing/... a function called from NoteServer::register_routes()
-void register_share_routes(notes::server::NoteServer& app);
-//   app.http().Post("/shares", [&app](const httplib::Request& req, httplib::Response& res) {
-//       auto user = app.authenticate(req, res);   // 401 already written if nullopt
-//       if (!user) return;
-//       auto note = app.storage().get_note_for_owner(id, user->id);  // ownership check
-//       ...
-//   });
-```
-- Extra tables: `app.storage().with_db([](sqlite3* db) { /* CREATE TABLE IF NOT EXISTS shares ... */ });`
-  Reference notes by `notes(id)` with `ON DELETE CASCADE` so deleting a note also removes its shares.
-- `storage().get_note(id)` (no owner check) and `storage().read_blob(id)` serve the ciphertext to a valid share link.
-- Use the server clock (`notes::server::unix_now()`) for expiry. Share tokens must be random
-  (`enc::random_bytes(32)`) and are a different thing from the login JWT.
+**Sharing (My).** Implemented in the same server: see [SHARING.md](SHARING.md) for routes, encrypted key envelope and client integration.
 
 ## Security design summary
 

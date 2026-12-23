@@ -1,0 +1,16 @@
+Build/test environment: Linux, GCC 14.2.0, OpenSSL 3.5.10.
+SQLite development header missing; temporary local API declarations used with system libsqlite3.so.0. Not part of repository.
+Command: make -C project_02_source -j2 test CPPFLAGS="-Iinclude -isystem third_party -I/tmp/my-sqlite-compat" LDLIBS="-lcrypto -l:libsqlite3.so.0 -pthread"
+PASS: starter modules compiled and linked (not functionality tests)
+29 tests, 150 checks, 0 failures
+[PASS] X25519, HKDF, AES key wrapping, peer/context/tamper rejection
+[PASS] authenticated upload -> share URL -> recipient decrypts original bytes
+[PASS] persisted share, owner-only revoke, wrong recipient denied
+[PASS] expiration, deletion cascade, unknown tokens
+ALL SHARING TESTS PASSED (61 checks)
+[PASS] Encrypt/Decrypt valid note
+[PASS] Reject wrong key
+[PASS] Reject tampered ciphertext
+[PASS] Local keystore save/load/delete
+[PASS] Upload/Download payload integration
+ALL CRYPTO TESTS PASSED!

@@ -1,6 +1,7 @@
 #include "notes/server/app.hpp"
 
 #include "notes/server/encoding.hpp"
+#include "notes/sharing.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -97,19 +98,20 @@ NoteServer::NoteServer(const ServerConfig& config)
         try {
             if (ep) std::rethrow_exception(ep);
         } catch (const std::exception& e) {
-            std::cerr << "[error] " << req.method << " " << req.path << ": " << e.what() << '\n';
+            std::cerr << "[error] " << req.method << " " << (req.path.rfind("/shares/", 0) == 0 ? "/shares/[redacted]" : req.path) << ": " << e.what() << '\n';
         } catch (...) {
-            std::cerr << "[error] " << req.method << " " << req.path << ": unknown exception\n";
+            std::cerr << "[error] " << req.method << " " << (req.path.rfind("/shares/", 0) == 0 ? "/shares/[redacted]" : req.path) << ": unknown exception\n";
         }
         send_error(res, 500, "internal server error");  // no internal details leak to the client
     });
     if (config_.log_requests) {
         // Logs method, path and status only: never bodies or Authorization headers.
         http_.set_logger([](const httplib::Request& req, const httplib::Response& res) {
-            std::cout << "[http] " << req.method << " " << req.path << " -> " << res.status << std::endl;
+            std::cout << "[http] " << req.method << " " << (req.path.rfind("/shares/", 0) == 0 ? "/shares/[redacted]" : req.path) << " -> " << res.status << std::endl;
         });
     }
     register_routes();
+    sharing::register_share_routes(*this);
 }
 
 void NoteServer::register_routes() {

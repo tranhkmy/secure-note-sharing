@@ -1,8 +1,8 @@
 # Phân công 5 ngày
 - Khôi Vũ: Server, hashing/salting, JWT, quản lý note, test auth/API.
-- My: AES, sinh khóa mỗi file, encrypt/decrypt, local key management, test mã hóa.
-- Phúc: Client, session token, menu, giao tiếp với API, tích hợp, test end-to-end và tổng hợp báo cáo.
-- Khang: DH, session key, bảo vệ file key khi chia sẻ, share URL, expiry, revoke, test sharing.
+- Phúc: AES, sinh khóa mỗi file, encrypt/decrypt, local key management, test mã hóa.
+- My: DH, session key, bảo vệ file key khi chia sẻ, share URL, expiry, revoke, test sharing.
+- Khang: Client, session token, menu, giao tiếp với API, tích hợp, test end-to-end và tổng hợp báo cáo.
 
 Ngày 1: Thống nhất thư viện/API/interface và setup repo.
 Ngày 2: Implement riêng từng module, kiểm thử đơn vị.
